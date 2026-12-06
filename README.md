@@ -249,10 +249,14 @@ reasoning-token accounting. Timing includes your network and the provider's
 queue, so compare runs taken close together and prefer p50 over a single sample.
 A fast endpoint is not necessarily a good one — read the responses too, or make
 the comparison say it: `--expect` / `--expect-regex` fail an answer that does not
-contain what you asked for, and `--json` includes the text of every run. A
-substring check still only proves the answer contains something, not that the
-whole answer is right; for a strict benchmark compare against a reference or
-use several `--expect-regex` patterns.
+contain what you asked for, and `--json` includes the text of every run. The
+check is literal string / regex matching on the answer text (reasoning excluded),
+not semantic grading: a wrong answer that happens to contain the string passes,
+and a correct paraphrase without it fails. With `--runs N` every successful run
+is checked; one mismatch marks the target `FAIL` and the table shows the first
+unmet requirement. A substring check still only proves the answer contains
+something, not that the whole answer is right; for a strict benchmark compare
+against a reference or use several `--expect-regex` patterns.
 
 ## Development
 
