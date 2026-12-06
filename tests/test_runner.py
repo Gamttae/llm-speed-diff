@@ -26,7 +26,10 @@ from llm_speed_diff.pricing import estimate_cost, lookup_price  # noqa: E402
 from llm_speed_diff.runner import (  # noqa: E402
     BenchmarkConfig,
     ConfigError,
+    Measurement,
     ModelTarget,
+    Report,
+    TargetReport,
     _estimate_tokens,
     extract_text_delta,
     extract_usage,
@@ -609,6 +612,56 @@ class ExpectationTests(unittest.TestCase):
         table = format_table(report)
         self.assertIn("FAIL", table)
         self.assertIn("Quality check failed", table)
+
+    def _mixed_report(self, verdicts):
+        """A report where len(verdicts) runs happened: None means the run failed."""
+        target = ModelTarget(name="m", url="http://127.0.0.1:9/v1/chat/completions", model="mock")
+        runs = []
+        for index, verdict in enumerate(verdicts):
+            if verdict is None:
+                runs.append(
+                    Measurement(target="m", model="mock", index=index, ok=False, error="500")
+                )
+            else:
+                runs.append(
+                    Measurement(
+                        target="m",
+                        model="mock",
+                        index=index,
+                        ttft_s=0.01,
+                        total_s=0.2,
+                        completion_tokens=10,
+                        passed=verdict,
+                    )
+                )
+        report = Report(
+            prompt="hi",
+            config=BenchmarkConfig(prompt="hi", runs=len(verdicts)),
+            results=[TargetReport(target=target, runs=runs)],
+            started_at="2026-01-01T00:00:00Z",
+            duration_s=1.0,
+        )
+        return report, report.results[0]
+
+    def test_check_uses_the_runs_that_returned(self) -> None:
+        report, result = self._mixed_report([True, None, None])
+        self.assertIs(result.passed, True)
+        table = format_table(report)
+        self.assertIn("1/3", table)
+        self.assertIn("PASS", table)
+
+    def test_check_fails_when_the_only_answer_mismatches(self) -> None:
+        report, result = self._mixed_report([None, False, None])
+        self.assertIs(result.passed, False)
+        self.assertIn("FAIL", format_table(report))
+
+    def test_check_is_dash_when_every_run_failed(self) -> None:
+        report, result = self._mixed_report([None, None, None])
+        self.assertIsNone(result.passed)
+        table = format_table(report)
+        self.assertIn("0/3", table)
+        self.assertNotIn("PASS", table)
+        self.assertNotIn("FAIL", table)
 
     def test_models_json_expect_field(self) -> None:
         with MockLLMServer(first_token_delay=0.01, token_delay=0.0) as server:

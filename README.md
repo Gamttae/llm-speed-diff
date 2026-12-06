@@ -254,7 +254,10 @@ check is literal string / regex matching on the answer text (reasoning excluded)
 not semantic grading: a wrong answer that happens to contain the string passes,
 and a correct paraphrase without it fails. With `--runs N` every successful run
 is checked; one mismatch marks the target `FAIL` and the table shows the first
-unmet requirement. A substring check still only proves the answer contains
+unmet requirement. Runs that ended in a network or HTTP error are skipped by the
+check instead of counting as a mismatch: a target with `1/3` in `OK` has its
+`Check` decided by the one answer that came back, and shows `—` when no run
+returned an answer at all (or when no expectation is set). A substring check still only proves the answer contains
 something, not that the whole answer is right; for a strict benchmark compare
 against a reference or use several `--expect-regex` patterns.
 
@@ -264,7 +267,7 @@ against a reference or use several `--expect-regex` patterns.
 python -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
 
-python -m unittest discover -s tests -v   # 84 tests, no API keys needed
+python -m unittest discover -s tests -v   # 87 tests, no API keys needed
 ruff check . && ruff format --check .
 ```
 
