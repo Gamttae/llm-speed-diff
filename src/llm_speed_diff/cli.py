@@ -63,7 +63,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-tokens", type=int, metavar="N", help="max completion tokens (default 256)"
     )
     parser.add_argument(
-        "--temperature", type=float, metavar="T", help="sampling temperature (default 0.0)"
+        "--temperature",
+        type=float,
+        metavar="T",
+        help="sampling temperature; omitted by default so the provider default applies",
     )
     parser.add_argument(
         "--timeout", type=float, metavar="SEC", help="per-request socket timeout (default 120)"
@@ -135,7 +138,7 @@ def _validate(settings: dict[str, Any]) -> None:
         raise ConfigError("--warmup cannot be negative")
     if settings["max_tokens"] < 1:
         raise ConfigError("--max-tokens must be at least 1")
-    if settings["temperature"] < 0:
+    if settings["temperature"] is not None and settings["temperature"] < 0:
         raise ConfigError("--temperature cannot be negative")
     if settings["timeout"] <= 0:
         raise ConfigError("--timeout must be positive")
@@ -280,7 +283,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "runs": _setting(args.runs, defaults, "runs", 3),
             "warmup": _setting(args.warmup, defaults, "warmup", 0),
             "max_tokens": _setting(args.max_tokens, defaults, "max_tokens", 256),
-            "temperature": _setting(args.temperature, defaults, "temperature", 0.0),
+            "temperature": _setting(args.temperature, defaults, "temperature", None),
             "timeout": _setting(args.timeout, defaults, "timeout", 120.0),
             "jobs": _setting(args.jobs, defaults, "jobs", 1),
             "stream_usage": _setting(args.stream_usage, defaults, "stream_usage", True),
@@ -292,7 +295,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             for key in ("runs", "warmup", "max_tokens", "jobs"):
                 settings[key] = int(settings[key])
             for key in ("temperature", "timeout"):
-                settings[key] = float(settings[key])
+                if settings[key] is not None:
+                    settings[key] = float(settings[key])
             for key in ("price_in", "price_out"):
                 if settings[key] is not None:
                     settings[key] = float(settings[key])

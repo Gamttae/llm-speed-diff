@@ -54,7 +54,7 @@ Create `models.json`:
 
 ```json
 {
-  "defaults": { "runs": 3, "max_tokens": 256, "temperature": 0 },
+  "defaults": { "runs": 3, "max_tokens": 256 },
   "models": [
     {
       "name": "grok-4",
@@ -143,7 +143,7 @@ completely, `2` usage or configuration error.
 | `--runs N` | 3 | Measured runs per target |
 | `--warmup N` | 0 | Discarded warm-up runs per target |
 | `--max-tokens N` | 256 | `max_tokens` for every request |
-| `--temperature T` | 0.0 | Sampling temperature |
+| `--temperature T` | unset | Sampling temperature; unset means the provider's default (some reasoning models reject an explicit value) |
 | `--timeout SEC` | 120 | Per-request socket timeout |
 | `--jobs N` | 1 | Targets benchmarked in parallel |
 | `--stat {mean,p50,min,max}` | p50 | Statistic shown in the table |
@@ -162,7 +162,7 @@ completely, `2` usage or configuration error.
     "runs": 5,
     "warmup": 0,
     "max_tokens": 256,
-    "temperature": 0,
+    "temperature": null,
     "timeout": 120,
     "stream_usage": true,
     "prompt": "optional prompt for this comparison",
@@ -190,6 +190,8 @@ completely, `2` usage or configuration error.
 - `price_in` / `price_out` are USD per 1M tokens. They override the built-in
   table, which is a small, deliberately rough convenience list — **provider
   prices change, so pass your real rates when money matters.**
+- `temperature` is optional: leave it out (or set it to `null`) to use the
+  provider default, which is the only setting some reasoning models accept.
 - CLI flags override `defaults`; a per-target price overrides `--price-in` /
   `--price-out`.
 - A bare JSON array of models is also accepted.

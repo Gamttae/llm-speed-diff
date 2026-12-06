@@ -88,7 +88,7 @@ class BenchmarkConfig:
 
     prompt: str
     max_tokens: int = 256
-    temperature: float = 0.0
+    temperature: float | None = None
     runs: int = 3
     timeout: float = 120.0
     stream_usage: bool = True
@@ -410,7 +410,7 @@ def stream_chat(
     prompt: str,
     *,
     max_tokens: int = 256,
-    temperature: float = 0.0,
+    temperature: float | None = None,
     timeout: float = 120.0,
     stream_usage: bool = True,
     index: int = 0,
@@ -423,9 +423,10 @@ def stream_chat(
         "model": target.model,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
-        "temperature": temperature,
         "stream": True,
     }
+    if temperature is not None:
+        payload["temperature"] = temperature
     if stream_usage:
         payload["stream_options"] = {"include_usage": True}
 

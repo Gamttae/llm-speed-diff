@@ -482,7 +482,9 @@ class CliTests(TempFilesMixin, unittest.TestCase):
                     "--quiet",
                 ]
             )
-            self.assertEqual(server.requests[0]["headers"]["Authorization"], "Bearer secret-a")
+            request = server.requests[0]
+            self.assertEqual(request["headers"]["Authorization"], "Bearer secret-a")
+            self.assertNotIn("temperature", request["body"])
 
         self.assertEqual(code, 0)
         data = json.loads(out)
