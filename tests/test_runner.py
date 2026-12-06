@@ -27,6 +27,7 @@ from llm_speed_diff.runner import (  # noqa: E402
     BenchmarkConfig,
     ConfigError,
     ModelTarget,
+    _estimate_tokens,
     extract_text_delta,
     extract_usage,
     load_targets,
@@ -256,6 +257,50 @@ class ConfigTests(TempFilesMixin, unittest.TestCase):
             load_targets(path)
 
 
+class TokenEstimateTests(unittest.TestCase):
+    """The fallback estimator used when a server sends no ``usage`` object."""
+
+    def test_ascii_uses_four_characters_per_token(self) -> None:
+        self.assertEqual(_estimate_tokens("hello world!"), 3)  # 12 chars / 4
+        self.assertEqual(_estimate_tokens("a"), 1)
+        self.assertEqual(_estimate_tokens(""), 1)
+
+    def test_korean_is_not_counted_at_four_characters_per_token(self) -> None:
+        text = "안녕하세요"  # 5 Hangul syllables, three UTF-8 bytes each
+        self.assertEqual(_estimate_tokens(text), 3)  # 5 / 1.5, rounded
+        self.assertGreater(_estimate_tokens(text), len(text) // 4)
+
+    def test_kana_and_han_count_as_cjk(self) -> None:
+        self.assertEqual(_estimate_tokens("こんにちは"), 3)  # 5 / 1.5
+        self.assertEqual(_estimate_tokens("你好世界"), 3)  # 4 / 1.5
+
+    def test_mixed_text_adds_the_two_classes(self) -> None:
+        # 6 ASCII chars / 4 = 1.5 plus 5 Hangul / 1.5 = 3.33, so 5 tokens.
+        self.assertEqual(_estimate_tokens("hello안녕하세요!"), 5)
+
+    def test_long_korean_text_scales_linearly(self) -> None:
+        text = "안녕하세요 " * 100  # 500 Hangul + 100 spaces
+        estimate = _estimate_tokens(text)
+        self.assertGreater(estimate, len(text) // 4)
+        self.assertGreater(estimate, 300)
+        self.assertLess(estimate, 420)
+
+    def test_missing_usage_counts_korean_completion_as_korean(self) -> None:
+        tokens = ["안", "녕", "하", "세", "요"]
+        with MockLLMServer(
+            tokens=tokens, include_usage=False, first_token_delay=0.01, token_delay=0.0
+        ) as server:
+            measurement = stream_chat(
+                ModelTarget(name="m", url=server.url, model="mock-model"), "안녕하세요"
+            )
+        self.assertTrue(measurement.ok, measurement.error)
+        self.assertTrue(measurement.tokens_estimated)
+        # The old len(text) // 4 rule would call this one token; a Korean
+        # tokenizer needs about three, and prompt and completion both use it.
+        self.assertEqual(measurement.completion_tokens, 3)
+        self.assertEqual(measurement.prompt_tokens, 3)
+
+
 class StreamChatTests(unittest.TestCase):
     def test_measures_ttft_total_tps_tokens_and_cost(self) -> None:
         with MockLLMServer(
@@ -320,7 +365,7 @@ class StreamChatTests(unittest.TestCase):
         self.assertIsNotNone(measurement.completion_tokens)
         assert measurement.completion_tokens is not None
         self.assertGreater(measurement.completion_tokens, 0)
-        self.assertEqual(measurement.completion_tokens, len(measurement.text) // 4)
+        self.assertEqual(measurement.completion_tokens, _estimate_tokens(measurement.text))
         self.assertIsNotNone(measurement.prompt_tokens)
 
     def test_missing_usage_still_prices_cost_with_explicit_prices(self) -> None:

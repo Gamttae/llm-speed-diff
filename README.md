@@ -30,7 +30,7 @@ reflect the user experience instead of a batch job.
 | **TTFT** | Wall time from sending the HTTP request to the first non-empty `content` or reasoning delta arriving on the SSE stream. Includes DNS/TCP/TLS and server queueing. |
 | **Total** | Wall time until the stream ends (`[DONE]` or connection close). |
 | **TPS** | Completion tokens ÷ (total − TTFT) — the pace after the first token, which is what "feels fast" while reading. |
-| **Tokens** | From the stream's `usage` object when the server sends one; otherwise estimated at ~4 characters per token and marked `~`. |
+| **Tokens** | From the stream's `usage` object when the server sends one; otherwise estimated per script — about 4 characters per token for ASCII and whitespace, about 1.5 for Korean, Chinese and Japanese — and marked `~`. |
 | **Cost** | Tokens × the price you give (USD per 1M input/output tokens), or a built-in rough list price if the model is recognized. |
 
 Every run is a real streaming `POST /v1/chat/completions`, so anything that
@@ -121,6 +121,15 @@ completely, `2` usage or configuration error.
 - The request asks for `stream_options: {"include_usage": true}`. Servers that
   ignore it still work: token counts are estimated from the response text and
   flagged `tokens_estimated` / `~`.
+- The estimate is script-aware, because one characters-per-token rule cannot
+  serve ASCII and CJK at once. ASCII prose and code average about 4 characters
+  per token; Korean, Chinese and Japanese average about 1.5, since most
+  syllables and ideographs are one token and each is three UTF-8 bytes. A
+  Korean answer estimated at `len(text) // 4` would report roughly 2.5x too few
+  tokens and therefore too high a TPS. Mixed text is counted class by class:
+  `tokens ≈ CJK chars / 1.5 + other chars / 4`. It stays an estimate — a
+  tokenizer's real count varies with vocabulary — so pass a server that reports
+  `usage` when the TPS number matters.
 - The SSE parser is incremental and tolerant: chunks split mid-line or
   mid-UTF-8, CRLF, comments, multi-line `data:`, missing `[DONE]`, and
   keep-alive pings are all handled.
@@ -198,11 +207,14 @@ completely, `2` usage or configuration error.
 
 ## Caveats
 
-Cost is an estimate, not an invoice: it ignores cached-input discounts, batch
-pricing, minimum charges, and provider-specific reasoning-token accounting.
-Timing includes your network and the provider's queue, so compare runs taken
-close together and prefer p50 over a single sample. A fast endpoint is not
-necessarily a good one — read the responses too; `--json` includes the text.
+Token counts without `usage` are estimates from character counts, not a real
+tokenizer; they are closest for prose and furthest off for code, numbers and
+long repeated strings. Cost is an estimate, not an invoice: it ignores
+cached-input discounts, batch pricing, minimum charges, and provider-specific
+reasoning-token accounting. Timing includes your network and the provider's
+queue, so compare runs taken close together and prefer p50 over a single sample.
+A fast endpoint is not necessarily a good one — read the responses too; `--json`
+includes the text.
 
 ## Development
 
@@ -210,7 +222,7 @@ necessarily a good one — read the responses too; `--json` includes the text.
 python -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
 
-python -m unittest discover -s tests -v   # 61 tests, no API keys needed
+python -m unittest discover -s tests -v   # 67 tests, no API keys needed
 ruff check . && ruff format --check .
 ```
 

@@ -35,6 +35,11 @@ from .sse import SSEEvent, SSEParser
 
 USER_AGENT = f"llm-speed-diff/{__version__}"
 
+#: Characters per token when the server omits ``usage``. ASCII prose and code
+#: average about four; Hangul, Han and kana tokenizers land near 1.5.
+ASCII_CHARS_PER_TOKEN = 4.0
+CJK_CHARS_PER_TOKEN = 1.5
+
 
 class ConfigError(ValueError):
     """The target configuration is invalid."""
@@ -400,9 +405,48 @@ def _read_error_body(exc: urllib.error.HTTPError) -> str:
     return text.strip()[:300]
 
 
+def _is_cjk(char: str) -> bool:
+    """True for scripts that tokenizers usually split per character or per pair.
+
+    Covers Hangul (jamo and syllables), kana, Han ideographs and their
+    compatibility blocks, CJK punctuation, and full-width forms. Those are the
+    characters where a 4-characters-per-token rule underestimates tokens by
+    roughly 2.5x.
+    """
+    point = ord(char)
+    return (
+        0x1100 <= point <= 0x11FF  # Hangul Jamo
+        or 0x2E80 <= point <= 0x2FDF  # CJK radicals, Kangxi radicals
+        or 0x3000 <= point <= 0x303F  # CJK symbols and punctuation
+        or 0x3040 <= point <= 0x30FF  # Hiragana, Katakana
+        or 0x3130 <= point <= 0x318F  # Hangul compatibility Jamo
+        or 0x31F0 <= point <= 0x31FF  # Katakana phonetic extensions
+        or 0x3400 <= point <= 0x4DBF  # CJK unified ideographs extension A
+        or 0x4E00 <= point <= 0x9FFF  # CJK unified ideographs
+        or 0xA960 <= point <= 0xA97F  # Hangul Jamo extended-A
+        or 0xAC00 <= point <= 0xD7A3  # Hangul syllables
+        or 0xF900 <= point <= 0xFAFF  # CJK compatibility ideographs
+        or 0xFF00 <= point <= 0xFFEF  # half-width and full-width forms
+        or 0x20000 <= point <= 0x2FA1F  # CJK extensions B-F and supplement
+    )
+
+
 def _estimate_tokens(text: str) -> int:
-    """Rough token estimate (~4 characters per token) for servers without usage."""
-    return max(1, len(text) // 4)
+    """Estimate tokens for servers that do not report ``usage``.
+
+    A single characters-per-token rule cannot serve both scripts: English and
+    source code average about 4 characters per token, while Korean, Chinese and
+    Japanese come out near 1.5 because most syllables and ideographs are one
+    token and are written in three UTF-8 bytes each. Estimating CJK text at
+    ``len // 4`` undercounts its tokens (and so overstates tokens/sec) by
+    roughly 2.5x. Count the two classes separately and add them up.
+    """
+    if not text:
+        return 1
+    cjk_chars = sum(1 for char in text if _is_cjk(char))
+    other_chars = len(text) - cjk_chars
+    tokens = cjk_chars / CJK_CHARS_PER_TOKEN + other_chars / ASCII_CHARS_PER_TOKEN
+    return max(1, round(tokens))
 
 
 def stream_chat(
