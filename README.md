@@ -1,0 +1,222 @@
+# llm-speed-diff
+
+**Benchmark what users actually feel.** One prompt, many endpoints: time to
+first token, total latency, streaming throughput, tokens, and USD cost — side
+by side in your terminal.
+
+```console
+$ llm-speed-diff --targets models.json --runs 5
+
+Target        Model            TTFT   Total    TPS  Out tok   Cost/run  OK
+------------  -------------  ------  ------  -----  -------  ---------  ---
+grok-4        grok-4         412 ms  3.84 s   74.7      256  $0.003954  5/5
+gpt-4.1-mini  gpt-4.1-mini   298 ms  2.91 s   98.0      256  $0.000425  5/5
+llama-local   llama-3.3-70b   88 ms  2.05 s  130.5      256         $0  5/5
+
+p50 across 5 run(s) per target · TTFT = request sent → first streamed token · TPS = completion tokens ÷ (total − TTFT)
+```
+
+*(Illustrative numbers from a local mock; yours will differ.)*
+
+Provider benchmark pages measure whatever model, prompt and region flatter
+them. This tool measures **your prompt, your machine, your network, right
+now** — through the streaming path an app actually uses, so TTFT and tokens/sec
+reflect the user experience instead of a batch job.
+
+## What it measures
+
+| Metric | Definition |
+| --- | --- |
+| **TTFT** | Wall time from sending the HTTP request to the first non-empty `content` or reasoning delta arriving on the SSE stream. Includes DNS/TCP/TLS and server queueing. |
+| **Total** | Wall time until the stream ends (`[DONE]` or connection close). |
+| **TPS** | Completion tokens ÷ (total − TTFT) — the pace after the first token, which is what "feels fast" while reading. |
+| **Tokens** | From the stream's `usage` object when the server sends one; otherwise estimated at ~4 characters per token and marked `~`. |
+| **Cost** | Tokens × the price you give (USD per 1M input/output tokens), or a built-in rough list price if the model is recognized. |
+
+Every run is a real streaming `POST /v1/chat/completions`, so anything that
+speaks the OpenAI chat-completions format works: OpenAI, xAI, OpenRouter,
+Groq, Together, Fireworks, DeepSeek, Anthropic-compatible proxies, Ollama,
+llama.cpp server, vLLM, LM Studio, and friends.
+
+## Install
+
+Pure Python 3.9+, **zero runtime dependencies**.
+
+```console
+pip install -e .
+# or, isolated:
+pipx install .
+```
+
+## Quick start
+
+Create `models.json`:
+
+```json
+{
+  "defaults": { "runs": 3, "max_tokens": 256, "temperature": 0 },
+  "models": [
+    {
+      "name": "grok-4",
+      "url": "https://api.x.ai/v1",
+      "api_key_env": "XAI_API_KEY",
+      "model": "grok-4"
+    },
+    {
+      "name": "gpt-4.1-mini",
+      "url": "https://api.openai.com/v1",
+      "api_key_env": "OPENAI_API_KEY",
+      "model": "gpt-4.1-mini"
+    },
+    {
+      "name": "llama-local",
+      "url": "http://localhost:8080/v1",
+      "model": "llama-3.3-70b",
+      "price_in": 0,
+      "price_out": 0
+    }
+  ]
+}
+```
+
+```console
+export XAI_API_KEY=... OPENAI_API_KEY=...
+llm-speed-diff --targets models.json --runs 5
+```
+
+URLs may be a base (`https://api.x.ai/v1`), a host (`http://localhost:8080`),
+or a full endpoint (`.../v1/chat/completions`) — the tool normalizes them.
+
+### One-off targets
+
+No config file needed:
+
+```console
+llm-speed-diff \
+  --model "https://api.x.ai/v1,XAI_API_KEY,grok-4" \
+  --model "http://localhost:11434/v1,,llama3.2" \
+  --prompt "Explain CRDTs to a backend engineer in 3 sentences." \
+  --runs 5 --max-tokens 200
+```
+
+The format is `URL,API_KEY_ENV,MODEL_ID[,NAME]`. Leave the env name empty for
+keyless local servers.
+
+### Machine-readable output
+
+```console
+llm-speed-diff --targets models.json --runs 10 --json > bench.json
+```
+
+JSON contains every run (TTFT, total, generation time, TPS, tokens, estimated
+flag, cost, response text) plus mean/p50/min/max per target and a total cost.
+Exit codes: `0` all targets succeeded, `1` at least one target failed
+completely, `2` usage or configuration error.
+
+## How it works
+
+- Each run is one streaming request; `--runs N` repeats it and reports
+  mean/**p50**/min/max. The table shows p50 by default; `--stat mean|p50|min|max`
+  switches it, and JSON always holds all four.
+- The request asks for `stream_options: {"include_usage": true}`. Servers that
+  ignore it still work: token counts are estimated from the response text and
+  flagged `tokens_estimated` / `~`.
+- The SSE parser is incremental and tolerant: chunks split mid-line or
+  mid-UTF-8, CRLF, comments, multi-line `data:`, missing `[DONE]`, and
+  keep-alive pings are all handled.
+- Targets run **sequentially by default** so parallel traffic does not distort
+  latency. `--jobs N` benchmarks N targets concurrently when wall-clock time
+  matters more than fairness.
+- `--warmup N` sends discarded requests first (useful for cold local models
+  that load weights on first use).
+- No retries: a failed run is reported, not silently retried, so flaky
+  endpoints show up as flaky.
+
+## CLI reference
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--targets PATH` | — | JSON config file |
+| `--model SPEC` | — | Inline target `URL,KEY_ENV,MODEL_ID[,NAME]` (repeatable) |
+| `--prompt TEXT` | built-in prompt | Prompt sent to every target |
+| `--prompt-file PATH` | — | Read the prompt from a file |
+| `--runs N` | 3 | Measured runs per target |
+| `--warmup N` | 0 | Discarded warm-up runs per target |
+| `--max-tokens N` | 256 | `max_tokens` for every request |
+| `--temperature T` | 0.0 | Sampling temperature |
+| `--timeout SEC` | 120 | Per-request socket timeout |
+| `--jobs N` | 1 | Targets benchmarked in parallel |
+| `--stat {mean,p50,min,max}` | p50 | Statistic shown in the table |
+| `--price-in USD` | — | Input price per 1M tokens for targets without their own |
+| `--price-out USD` | — | Output price per 1M tokens for targets without their own |
+| `--stream-usage` / `--no-stream-usage` | on | Ask the server to report token usage |
+| `--json` | off | Emit JSON instead of a table |
+| `--quiet` | off | No progress lines on stderr |
+| `--version` | — | Print version |
+
+## Config file reference
+
+```json
+{
+  "defaults": {
+    "runs": 5,
+    "warmup": 0,
+    "max_tokens": 256,
+    "temperature": 0,
+    "timeout": 120,
+    "stream_usage": true,
+    "prompt": "optional prompt for this comparison",
+    "stat": "p50",
+    "price_in": 0.5,
+    "price_out": 1.5
+  },
+  "models": [
+    {
+      "name": "grok-4",
+      "url": "https://api.x.ai/v1",
+      "api_key_env": "XAI_API_KEY",
+      "model": "grok-4",
+      "price_in": 3.0,
+      "price_out": 15.0,
+      "headers": { "X-Custom": "value" }
+    }
+  ]
+}
+```
+
+- `name` is optional and defaults to the model id; names must be unique.
+- `api_key_env` names an environment variable. A literal `api_key` is also
+  accepted, but keeping keys out of files is safer.
+- `price_in` / `price_out` are USD per 1M tokens. They override the built-in
+  table, which is a small, deliberately rough convenience list — **provider
+  prices change, so pass your real rates when money matters.**
+- CLI flags override `defaults`; a per-target price overrides `--price-in` /
+  `--price-out`.
+- A bare JSON array of models is also accepted.
+
+## Caveats
+
+Cost is an estimate, not an invoice: it ignores cached-input discounts, batch
+pricing, minimum charges, and provider-specific reasoning-token accounting.
+Timing includes your network and the provider's queue, so compare runs taken
+close together and prefer p50 over a single sample. A fast endpoint is not
+necessarily a good one — read the responses too; `--json` includes the text.
+
+## Development
+
+```console
+python -m venv .venv && . .venv/bin/activate
+pip install -e ".[dev]"
+
+python -m unittest discover -s tests -v   # 61 tests, no API keys needed
+ruff check . && ruff format --check .
+```
+
+The test suite starts a local HTTP server that streams real SSE chunks with
+controlled delays, then verifies TTFT, total time, TPS, usage fallback, cost
+math, multi-run aggregation, error handling, and the CLI's JSON/table output
+end to end.
+
+## License
+
+MIT © 2026 Tae-kyung
