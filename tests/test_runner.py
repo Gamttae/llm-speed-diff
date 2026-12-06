@@ -32,6 +32,7 @@ from llm_speed_diff.runner import (  # noqa: E402
     extract_usage,
     load_targets,
     normalize_endpoint,
+    parse_expect_spec,
     parse_model_spec,
     run_benchmark,
     stream_chat,
@@ -499,6 +500,240 @@ class BenchmarkTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(len(result.failures), 2)
         self.assertIn("Failures:", format_table(report))
+
+
+class ExpectationTests(unittest.TestCase):
+    """The optional quality gate: a fast but wrong answer must not win."""
+
+    def test_no_expectation_means_no_verdict(self) -> None:
+        target = ModelTarget(name="m", url="http://x", model="m")
+        self.assertFalse(target.has_expectations)
+        self.assertEqual(target.check("anything"), (None, None))
+
+    def test_substring_pass_and_fail(self) -> None:
+        target = ModelTarget(
+            name="m", url="http://x", model="m", expect_contains=("Paris", "France")
+        )
+        self.assertEqual(target.check("Paris is in France"), (True, None))
+        passed, reason = target.check("Paris is in Texas")
+        self.assertFalse(passed)
+        self.assertIn("France", reason or "")
+
+    def test_regex_pass_and_fail(self) -> None:
+        target = ModelTarget(name="m", url="http://x", model="m", expect_regex=(r"\b4\b",))
+        self.assertEqual(target.check("the answer is 4."), (True, None))
+        passed, reason = target.check("the answer is 5.")
+        self.assertFalse(passed)
+        self.assertIn("4", reason or "")
+
+    def test_parse_string_list_and_object(self) -> None:
+        self.assertEqual(parse_expect_spec("Paris"), (("Paris",), ()))
+        self.assertEqual(parse_expect_spec(["a", "b"]), (("a", "b"), ()))
+        self.assertEqual(
+            parse_expect_spec({"contains": "a", "regex": ["^b", "c$"]}),
+            (("a",), ("^b", "c$")),
+        )
+        self.assertEqual(parse_expect_spec([{"regex": "^a"}, "b"]), (("b",), ("^a",)))
+        self.assertEqual(parse_expect_spec(None), ((), ()))
+
+    def test_invalid_regex_is_rejected(self) -> None:
+        with self.assertRaises(ConfigError):
+            parse_expect_spec({"regex": "(unclosed"})
+
+    def test_unknown_or_empty_expect_is_rejected(self) -> None:
+        with self.assertRaises(ConfigError):
+            parse_expect_spec({"substring": "a"})
+        with self.assertRaises(ConfigError):
+            parse_expect_spec([""])
+        with self.assertRaises(ConfigError):
+            parse_expect_spec(42)
+
+    def test_stream_chat_records_the_verdict(self) -> None:
+        with MockLLMServer(first_token_delay=0.01, token_delay=0.0) as server:
+            good = stream_chat(
+                ModelTarget(
+                    name="good", url=server.url, model="mock-model", expect_contains=("mock LLM",)
+                ),
+                "hi",
+            )
+            bad = stream_chat(
+                ModelTarget(
+                    name="bad",
+                    url=server.url,
+                    model="mock-model",
+                    expect_regex=(r"^\d+ apples$",),
+                ),
+                "hi",
+            )
+            untested = stream_chat(
+                ModelTarget(name="plain", url=server.url, model="mock-model"), "hi"
+            )
+        self.assertTrue(good.ok, good.error)
+        self.assertIs(good.passed, True)
+        self.assertIsNone(good.check_reason)
+        self.assertIs(bad.passed, False)
+        self.assertIn("apples", bad.check_reason or "")
+        self.assertIsNone(untested.passed)
+
+    def test_failed_request_has_no_verdict(self) -> None:
+        with MockLLMServer(status=500) as server:
+            measurement = stream_chat(
+                ModelTarget(name="m", url=server.url, model="mock-model", expect_contains=("x",)),
+                "hi",
+            )
+        self.assertFalse(measurement.ok)
+        self.assertIsNone(measurement.passed)
+
+    def test_report_aggregates_the_verdict(self) -> None:
+        with MockLLMServer(first_token_delay=0.01, token_delay=0.0) as server:
+            target = ModelTarget(
+                name="m", url=server.url, model="mock-model", expect_contains=("mock LLM",)
+            )
+            report = run_benchmark([target], BenchmarkConfig(prompt="hi", runs=2))
+        result = report.results[0]
+        self.assertIs(result.passed, True)
+        payload = report.to_dict()["results"][0]
+        self.assertIs(payload["passed"], True)
+        self.assertEqual(payload["expect"]["contains"], ["mock LLM"])
+        self.assertIs(payload["runs"][0]["passed"], True)
+
+    def test_report_flags_a_failing_target(self) -> None:
+        with MockLLMServer(first_token_delay=0.01, token_delay=0.0) as server:
+            target = ModelTarget(
+                name="m", url=server.url, model="mock-model", expect_contains=("banana",)
+            )
+            report = run_benchmark([target], BenchmarkConfig(prompt="hi", runs=1))
+        result = report.results[0]
+        self.assertIs(result.passed, False)
+        self.assertIn("banana", result.check_reason or "")
+        table = format_table(report)
+        self.assertIn("FAIL", table)
+        self.assertIn("Quality check failed", table)
+
+    def test_models_json_expect_field(self) -> None:
+        with MockLLMServer(first_token_delay=0.01, token_delay=0.0) as server:
+            path = self._write(
+                json.dumps(
+                    {
+                        "models": [
+                            {
+                                "name": "m",
+                                "url": server.url,
+                                "model": "mock-model",
+                                "expect": {"contains": ["mock LLM"], "regex": ["Done"]},
+                            }
+                        ]
+                    }
+                )
+            )
+            targets, _ = load_targets(path)
+        self.assertEqual(targets[0].expect_contains, ("mock LLM",))
+        self.assertEqual(targets[0].expect_regex, ("Done",))
+
+    def _write(self, text: str) -> str:
+        fd, path = tempfile.mkstemp(suffix=".json", prefix="llm-speed-diff-")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        self.addCleanup(os.unlink, path)
+        return path
+
+
+class CliExpectationTests(TempFilesMixin, unittest.TestCase):
+    def _run(self, argv: list[str]) -> tuple[int, str, str]:
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_expect_flag_passes(self) -> None:
+        with MockLLMServer(first_token_delay=0.01, token_delay=0.0) as server:
+            code, out, _ = self._run(
+                [
+                    "--model",
+                    f"{server.url},,mock-model",
+                    "--runs",
+                    "1",
+                    "--expect",
+                    "mock LLM",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertIn("PASS", out)
+
+    def test_expect_flag_fails_with_exit_code_3(self) -> None:
+        with MockLLMServer(first_token_delay=0.01, token_delay=0.0) as server:
+            code, out, _ = self._run(
+                [
+                    "--model",
+                    f"{server.url},,mock-model",
+                    "--runs",
+                    "1",
+                    "--expect",
+                    "banana",
+                    "--json",
+                ]
+            )
+        self.assertEqual(code, 3)
+        payload = json.loads(out)
+        result = payload["results"][0]
+        self.assertIs(result["passed"], False)
+        self.assertIs(result["runs"][0]["passed"], False)
+        self.assertIn("banana", result["check"])
+
+    def test_expect_regex_flag(self) -> None:
+        with MockLLMServer(first_token_delay=0.01, token_delay=0.0) as server:
+            code, out, _ = self._run(
+                [
+                    "--model",
+                    f"{server.url},,mock-model",
+                    "--runs",
+                    "1",
+                    "--expect-regex",
+                    r"Hello world.*Done!$",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertIn("PASS", out)
+
+    def test_invalid_expect_regex_is_a_usage_error(self) -> None:
+        with MockLLMServer() as server:
+            code, _, err = self._run(
+                ["--model", f"{server.url},,mock-model", "--expect-regex", "(unclosed"]
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("valid regex", err)
+
+    def test_defaults_expect_applies_to_every_target(self) -> None:
+        with MockLLMServer(first_token_delay=0.01, token_delay=0.0) as server:
+            path = self.write_temp(
+                json.dumps(
+                    {
+                        "defaults": {"runs": 1, "max_tokens": 8, "expect": "mock LLM"},
+                        "models": [
+                            {"name": "a", "url": server.url, "model": "mock-model"},
+                            {
+                                "name": "b",
+                                "url": server.url,
+                                "model": "mock-model",
+                                "expect": "banana",
+                            },
+                        ],
+                    }
+                )
+            )
+            code, out, _ = self._run(["--targets", path, "--json"])
+        payload = json.loads(out)
+        self.assertEqual(payload["results"][0]["passed"], True)
+        self.assertEqual(payload["results"][1]["passed"], False)
+        self.assertEqual(payload["results"][1]["expect"]["contains"], ["banana"])
+        self.assertEqual(code, 3)
+
+    def test_untested_targets_show_a_dash(self) -> None:
+        with MockLLMServer(first_token_delay=0.01, token_delay=0.0) as server:
+            code, out, _ = self._run(["--model", f"{server.url},,mock-model", "--runs", "1"])
+        self.assertEqual(code, 0)
+        self.assertIn("—", out)
 
 
 class CliTests(TempFilesMixin, unittest.TestCase):

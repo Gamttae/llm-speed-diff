@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import socket
 import statistics
 import time
@@ -62,6 +63,30 @@ class ModelTarget:
     price_in: float | None = None
     price_out: float | None = None
     headers: dict[str, str] = field(default_factory=dict)
+    #: Substrings the answer must contain, and regexes it must match. A "fast
+    #: but wrong" model then shows up as FAIL instead of winning the table.
+    expect_contains: tuple[str, ...] = ()
+    expect_regex: tuple[str, ...] = ()
+
+    @property
+    def has_expectations(self) -> bool:
+        return bool(self.expect_contains or self.expect_regex)
+
+    def check(self, text: str) -> tuple[bool | None, str | None]:
+        """Judge one answer against the expectations.
+
+        Returns ``(None, None)`` when no expectation is configured, otherwise
+        ``(passed, reason)`` with the first unmet requirement as the reason.
+        """
+        if not self.has_expectations:
+            return None, None
+        for needle in self.expect_contains:
+            if needle not in text:
+                return False, f"missing {needle!r}"
+        for pattern in self.expect_regex:
+            if re.search(pattern, text) is None:
+                return False, f"no match for /{pattern}/"
+        return True, None
 
     def resolved_api_key(self) -> str | None:
         """Literal key first, then the environment variable, if configured."""
@@ -146,6 +171,59 @@ def _require_number(value: Any, field_name: str, *, minimum: float = 0.0) -> flo
     return float(value)
 
 
+def _string_list(value: Any, where: str) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        values = [value]
+    elif isinstance(value, list) and all(isinstance(item, str) for item in value):
+        values = list(value)
+    else:
+        raise ConfigError(f"{where} must be a string or an array of strings")
+    if any(not item for item in values):
+        raise ConfigError(f"{where} must not contain an empty string")
+    return values
+
+
+def parse_expect_spec(value: Any, where: str = "expect") -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Parse a JSON ``expect`` spec into ``(substrings, regexes)``.
+
+    Accepted shapes::
+
+        "Paris"                                  # one required substring
+        ["Paris", "France"]                     # all of them
+        {"contains": [...], "regex": [...]}     # either or both
+        [{"regex": "^Paris"}, "France"]         # a mix
+    """
+    contains: list[str] = []
+    regexes: list[str] = []
+
+    def add_regex(pattern: str) -> None:
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise ConfigError(f"{where} has an invalid regex {pattern!r}: {exc}") from exc
+        regexes.append(pattern)
+
+    def add(value: Any, label: str) -> None:
+        if isinstance(value, Mapping):
+            unknown = set(value) - {"contains", "regex"}
+            if unknown:
+                raise ConfigError(f"unknown {label} key(s): {', '.join(sorted(unknown))}")
+            contains.extend(_string_list(value.get("contains"), f"{label}.contains"))
+            for pattern in _string_list(value.get("regex"), f"{label}.regex"):
+                add_regex(pattern)
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                add(item, f"{label}[{index}]")
+        else:
+            contains.extend(_string_list(value, label))
+
+    if value is not None:
+        add(value, where)
+    return tuple(contains), tuple(regexes)
+
+
 def _target_from_mapping(item: Any, index: int) -> ModelTarget:
     where = f"models[{index}]"
     if not isinstance(item, Mapping):
@@ -179,6 +257,9 @@ def _target_from_mapping(item: Any, index: int) -> ModelTarget:
     ):
         raise ConfigError(f"{where}.headers must be an object of string values")
 
+    expect = item.get("expect")
+    expect_contains, expect_regex = parse_expect_spec(expect, f"{where}.expect")
+
     return ModelTarget(
         name=name.strip(),
         url=url.strip(),
@@ -188,6 +269,8 @@ def _target_from_mapping(item: Any, index: int) -> ModelTarget:
         price_in=prices["price_in"],
         price_out=prices["price_out"],
         headers=dict(headers),
+        expect_contains=expect_contains,
+        expect_regex=expect_regex,
     )
 
 
@@ -203,6 +286,7 @@ DEFAULT_KEYS = {
     "stream_usage",
     "price_in",
     "price_out",
+    "expect",
 }
 
 
@@ -347,6 +431,10 @@ class Measurement:
     text: str = ""
     events: int = 0
     finish_reason: str | None = None
+    #: Whether the answer met the target's ``expect`` rules; ``None`` when the
+    #: target has no expectations (or the request failed before an answer).
+    passed: bool | None = None
+    check_reason: str | None = None
 
     @property
     def generation_s(self) -> float | None:
@@ -378,6 +466,8 @@ class Measurement:
             "tokens_estimated": self.tokens_estimated,
             "cost_usd": None if self.cost_usd is None else round(self.cost_usd, 8),
             "text": self.text,
+            "passed": self.passed,
+            "check": self.check_reason,
         }
 
 
@@ -602,6 +692,9 @@ def stream_chat(
         measurement.prompt_tokens = prompt_tokens
         measurement.completion_tokens = completion_tokens
 
+        if measurement.ok:
+            measurement.passed, measurement.check_reason = target.check(measurement.text)
+
         pricing = target.effective_pricing()
         if pricing is not None:
             measurement.cost_usd = estimate_cost(
@@ -705,6 +798,21 @@ class TargetReport:
         costs = [run.cost_usd for run in self.successes if run.cost_usd is not None]
         return sum(costs) if costs else None
 
+    @property
+    def passed(self) -> bool | None:
+        """All successful runs met the expectations; ``None`` when untested."""
+        checks = [run.passed for run in self.successes if run.passed is not None]
+        if not checks:
+            return None
+        return all(checks)
+
+    @property
+    def check_reason(self) -> str | None:
+        for run in self.successes:
+            if run.passed is False:
+                return run.check_reason
+        return None
+
     def to_dict(self) -> dict[str, Any]:
         estimated = any(run.tokens_estimated for run in self.successes)
         return {
@@ -714,6 +822,12 @@ class TargetReport:
             "ok": self.ok,
             "successes": len(self.successes),
             "failures": len(self.failures),
+            "passed": self.passed,
+            "check": self.check_reason,
+            "expect": {
+                "contains": list(self.target.expect_contains),
+                "regex": list(self.target.expect_regex),
+            },
             "errors": [run.error for run in self.failures if run.error],
             "stats": {
                 "ttft_ms": self.ttft_ms.to_dict(digits=1) if self.ttft_ms else None,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections.abc import Sequence
 from typing import Any
@@ -17,6 +18,7 @@ from .runner import (
     ModelTarget,
     Report,
     load_targets,
+    parse_expect_spec,
     parse_model_spec,
     run_benchmark,
 )
@@ -37,6 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  llm-speed-diff --model https://api.x.ai/v1,XAI_API_KEY,grok-4 "
             "--prompt 'hello' --json\n"
             "  llm-speed-diff --targets models.json --price-in 0.5 --price-out 1.5\n"
+            "  llm-speed-diff --targets models.json --expect 'Paris' --expect-regex '^France'\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -96,6 +99,21 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="ask the server to include token usage in the stream (default on)",
+    )
+    parser.add_argument(
+        "--expect",
+        action="append",
+        metavar="TEXT",
+        help=(
+            "substring every answer must contain; repeatable, and applied to every "
+            "target (a fast but wrong model then shows FAIL)"
+        ),
+    )
+    parser.add_argument(
+        "--expect-regex",
+        action="append",
+        metavar="PATTERN",
+        help="regex every answer must match; repeatable, applied to every target",
     )
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     parser.add_argument("--quiet", action="store_true", help="no progress lines on stderr")
@@ -176,7 +194,7 @@ def _fmt_cost(value: float | None) -> str:
 def format_table(report: Report, stat: str = "p50") -> str:
     """Render a fixed-width comparison table."""
     index = STAT_CHOICES.index(stat)
-    headers = ["Target", "Model", "TTFT", "Total", "TPS", "Out tok", "Cost/run", "OK"]
+    headers = ["Target", "Model", "TTFT", "Total", "TPS", "Out tok", "Cost/run", "OK", "Check"]
     rows: list[list[str]] = []
     estimated = False
     for result in report.results:
@@ -195,6 +213,7 @@ def format_table(report: Report, stat: str = "p50") -> str:
             None if total is None else [total.mean, total.p50, total.min, total.max][index]
         )
         tps_value = None if tps is None else [tps.mean, tps.p50, tps.min, tps.max][index]
+        check_text = "—" if result.passed is None else ("PASS" if result.passed else "FAIL")
         rows.append(
             [
                 result.target.name,
@@ -205,6 +224,7 @@ def format_table(report: Report, stat: str = "p50") -> str:
                 token_text,
                 _fmt_cost(None if cost is None else cost.mean),
                 f"{len(result.successes)}/{len(result.runs)}",
+                check_text,
             ]
         )
 
@@ -245,6 +265,19 @@ def format_table(report: Report, stat: str = "p50") -> str:
         )
     if estimated:
         lines.append("* ~ token counts estimated from text because the server sent no usage.")
+    checked = [result for result in report.results if result.passed is not None]
+    if checked:
+        lines.append(
+            "Check = every successful run contained the expected text. "
+            "“—” means no --expect/--expect-regex (or expect in models.json) was set."
+        )
+    failed = [result for result in report.results if result.passed is False]
+    if failed:
+        lines.append("")
+        lines.append("Quality check failed:")
+        for result in failed:
+            reason = (result.check_reason or "unmet expectation").replace("\n", " ")
+            lines.append(f"  {result.target.name}: {reason}")
     return "\n".join(lines)
 
 
@@ -254,8 +287,13 @@ def _progress_printer(stream: Any):
         ttft = _fmt_ms(None if measurement.ttft_s is None else measurement.ttft_s * 1000)
         total = _fmt_s(measurement.total_s)
         tps = _fmt_tps(measurement.tps)
+        if measurement.passed is not None:
+            verdict = " PASS" if measurement.passed else " FAIL"
+        else:
+            verdict = ""
         print(
-            f"[{status}] {target.name} run {run_index}: TTFT {ttft} · total {total} · {tps} tok/s",
+            f"[{status}] {target.name} run {run_index}: TTFT {ttft} · total {total} · "
+            f"{tps} tok/s{verdict}",
             file=stream,
         )
 
@@ -312,6 +350,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             if target.price_out is None:
                 target.price_out = settings["price_out"]
 
+        # Quality gate: --expect / --expect-regex beat the file, and the file's
+        # top-level "defaults.expect" fills targets that have no expect of their own.
+        default_contains, default_regex = parse_expect_spec(
+            defaults.get("expect"), "defaults.expect"
+        )
+        cli_contains = tuple(args.expect or ())
+        cli_regex = tuple(args.expect_regex or ())
+        for pattern in cli_regex:
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                raise ConfigError(
+                    f"--expect-regex {pattern!r} is not a valid regex: {exc}"
+                ) from exc
+        for target in targets:
+            contains = list(target.expect_contains)
+            regexes = list(target.expect_regex)
+            if not contains and not regexes:
+                contains.extend(default_contains)
+                regexes.extend(default_regex)
+            contains.extend(cli_contains)
+            regexes.extend(cli_regex)
+            target.expect_contains = tuple(contains)
+            target.expect_regex = tuple(regexes)
+
         config = BenchmarkConfig(
             prompt=prompt,
             max_tokens=settings["max_tokens"],
@@ -344,6 +407,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         print(format_table(report, stat=settings["stat"]))
 
+    if any(result.passed is False for result in report.results):
+        return 3
     return 0 if all(result.ok for result in report.results) else 1
 
 
